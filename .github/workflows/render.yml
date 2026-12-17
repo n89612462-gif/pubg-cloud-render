@@ -1,0 +1,53 @@
+name: PUBG 90FPS Cloud Render
+
+on:
+  workflow_dispatch:
+    inputs:
+      video_url:
+        description: 'رابط مباشر للفيديو (اختياري) أو اتركه فارغاً لاستخدام input/NNNN.mp4'
+        required: false
+        default: ''
+      max_clips:
+        description: 'عدد اللقطات المستهدف'
+        required: false
+        default: '24'
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: 1. Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: 2. Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 3. Install FFmpeg & Dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y ffmpeg
+          pip install --upgrade pip
+          pip install opencv-python-headless numpy scipy soundfile scenedetect click rich
+
+      - name: 4. Prepare Input Video
+        run: |
+          mkdir -p input output
+          if [ -n "${{ github.event.inputs.video_url }}" ]; then
+            curl -L "${{ github.event.inputs.video_url }}" -o input/NNNN.mp4
+          fi
+          ls -lh input/
+
+      - name: 5. Run Cloud 90FPS Engine
+        run: |
+          python3 pubg_cloud_engine.py -i input/NNNN.mp4 -o output/NNNN_CLOUD_90FPS.mp4 --max-clips "${{ github.event.inputs.max_clips }}"
+
+      - name: 6. Upload Final Montage Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PUBG-90FPS-Montage
+          path: output/NNNN_CLOUD_90FPS.mp4
+          retention-days: 7
