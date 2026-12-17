@@ -4,50 +4,50 @@ on:
   workflow_dispatch:
     inputs:
       video_url:
-        description: 'رابط مباشر للفيديو (اختياري) أو اتركه فارغاً لاستخدام input/NNNN.mp4'
-        required: false
-        default: ''
+        description: 'رابط مباشر للفيديو (QQQ.mp4)'
+        required: true
+        type: string
+      audio_url:
+        description: 'رابط مباشر للصوت (SSS.m4a)'
+        required: true
+        type: string
       max_clips:
-        description: 'عدد اللقطات المستهدف'
+        description: 'عدد اللقطات / النقاط المستهدف'
         required: false
-        default: '24'
+        default: '22'
+        type: string
 
 jobs:
   render:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
-
     steps:
-      - name: 1. Checkout Repository
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: 2. Setup Python 3.11
+      - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
 
-      - name: 3. Install FFmpeg & Dependencies
+      - name: Install dependencies
         run: |
-          sudo apt-get update -y
+          sudo apt-get update
           sudo apt-get install -y ffmpeg
-          pip install --upgrade pip
-          pip install opencv-python-headless numpy scipy soundfile scenedetect click rich
+          pip install opencv-python-headless numpy soundfile scipy click
 
-      - name: 4. Prepare Input Video
+      - name: Download Video and Audio
         run: |
           mkdir -p input output
-          if [ -n "${{ github.event.inputs.video_url }}" ]; then
-            curl -L "${{ github.event.inputs.video_url }}" -o input/NNNN.mp4
-          fi
-          ls -lh input/
+          curl -L "${{ inputs.video_url }}" -o input/video.mp4
+          curl -L "${{ inputs.audio_url }}" -o input/raw_audio
+          ffmpeg -y -i input/raw_audio -ac 2 -ar 44100 input/music.wav
 
-      - name: 5. Run Cloud 90FPS Engine
+      - name: Run Director Cut Zero-Cut Engine
         run: |
-          python3 pubg_cloud_engine.py -i input/NNNN.mp4 -o output/NNNN_CLOUD_90FPS.mp4 --max-clips "${{ github.event.inputs.max_clips }}"
+          python pubg_cloud_engine.py -i input/video.mp4 -a input/music.wav -o output/final_directors_cut.mp4 --max-clips "${{ inputs.max_clips }}"
 
-      - name: 6. Upload Final Montage Artifact
+      - name: Upload Final Video
         uses: actions/upload-artifact@v4
         with:
-          name: PUBG-90FPS-Montage
-          path: output/NNNN_CLOUD_90FPS.mp4
-          retention-days: 7
+          name: final-directors-cut
+          path: output/final_directors_cut.mp4
