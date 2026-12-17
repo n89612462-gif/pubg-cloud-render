@@ -3,19 +3,14 @@ name: PUBG 90FPS Cloud Render
 on:
   workflow_dispatch:
     inputs:
-      video_url:
-        description: 'رابط مباشر للفيديو (QQQ.mp4)'
-        required: true
-        type: string
-      audio_url:
-        description: 'رابط مباشر للصوت (SSS.m4a)'
-        required: true
-        type: string
       max_clips:
         description: 'عدد اللقطات / النقاط المستهدف'
         required: false
         default: '22'
         type: string
+
+permissions:
+  contents: read
 
 jobs:
   render:
@@ -35,11 +30,15 @@ jobs:
           sudo apt-get install -y ffmpeg file
           pip install opencv-python-headless numpy soundfile scipy click
 
-      - name: Download Video and Audio
+      - name: Download Video and Audio from Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p input output
-          curl -fL -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36" "${{ inputs.video_url }}" -o input/video.mp4
-          curl -fL -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36" "${{ inputs.audio_url }}" -o input/raw_audio
+          gh release download raw-assets --pattern "QQQ.mp4" --dir input --clobber
+          gh release download raw-assets --pattern "SSS.m4a" --dir input --clobber
+          mv input/QQQ.mp4 input/video.mp4
+          mv input/SSS.m4a input/raw_audio
           ls -lh input/
           file input/video.mp4
           ffmpeg -y -i input/raw_audio -ac 2 -ar 44100 input/music.wav
