@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 from __future__ import annotations
-import os, json, shutil, tempfile, subprocess
+import json, shutil, tempfile, subprocess
 from pathlib import Path
 import cv2
 import numpy as np
@@ -10,13 +10,24 @@ import click
 
 CONFIG = {
     "scan_fps": 20.0,
-    "min_gap_sec": 1.60,
-    "pre_shot_sec": 1.15,
-    "post_shot_sec": 0.85,
-    "slowmo_factor": 0.40,
-    "slowmo_window_sec": 0.60,
+    "min_gap_sec": 3.5,
+    "slowmo_window_sec": 0.85,
     "target_fps": 90,
+    "min_beat_gap": 3.2,
+    "max_anchors": 22,
 }
+
+# الهوية اللونية السينمائية الحزينة (Cold Moody Film Look + Vignette)
+CINEMATIC_GRADE_ACTION = (
+    "eq=contrast=1.12:brightness=-0.02:saturation=0.86,"
+    "colorbalance=rs=-0.04:gs=-0.01:bs=0.06:rm=0.00:gm=0.00:bm=0.02,"
+    "vignette=PI/4.8"
+)
+CINEMATIC_GRADE_CALM = (
+    "eq=contrast=1.08:brightness=-0.04:saturation=0.72,"
+    "colorbalance=rs=-0.06:gs=-0.02:bs=0.09:rm=-0.02:gm=0.00:bm=0.04,"
+    "vignette=PI/4.2"
+)
 
 def run_checked(cmd):
     p = subprocess.run([str(x) for x in cmd], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -24,24 +35,40 @@ def run_checked(cmd):
         raise RuntimeError((p.stderr or "")[-4000:])
     return p
 
-def probe_video(path):
+def probe_duration(path: Path) -> dict:
     data = json.loads(run_checked([
         "ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", str(path)
     ]).stdout)
     streams = data.get("streams", [])
     v = next((s for s in streams if s.get("codec_type") == "video"), None)
-    a = next((s for s in streams if s.get("codec_type") == "audio"), None)
-    rate = v.get("avg_frame_rate") or v.get("r_frame_rate") or "60/1"
-    num, den = map(float, rate.split("/")) if "/" in rate else (float(rate), 1.0)
-    return {
-        "width": int(v["width"]), "height": int(v["height"]),
-        "fps": num / max(den, 1e-6),
-        "duration": float(v.get("duration") or data.get("format", {}).get("duration") or 0.0),
-        "has_audio": a is not None,
-    }
+    dur = float(data.get("format", {}).get("duration") or (v.get("duration") if v else 0.0) or 0.0)
+    fps = 60.0
+    if v:
+        rate = v.get("avg_frame_rate") or v.get("r_frame_rate") or "60/1"
+        num, den = map(float, rate.split("/")) if "/" in rate else (float(rate), 1.0)
+        fps = num / max(den, 1e-6)
+    return {"duration": dur, "fps": fps}
 
-def detect_enemy_drops(video_path, info, target_clips=24):
+def detect_music_beats(wav_path: Path, max_beats: int) -> list[float]:
+    audio, sr = sf.read(str(wav_path))
+    if audio.ndim > 1:
+        audio = np.mean(audio, axis=1)
+    sos = signal.butter(4, 180, btype="lowpass", fs=sr, output="sos")
+    bass = signal.sosfiltfilt(sos, audio)
+    hop = int(sr * 0.02)
+    n_frames = len(bass) // hop
+    env = np.sqrt(np.mean(bass[:n_frames * hop].reshape(n_frames, hop) ** 2, axis=1))
+    env = np.convolve(env, np.ones(5) / 5.0, mode="same")
+    onset = np.maximum(0.0, np.diff(env, prepend=env[0]))
+    thresh = float(np.percentile(onset, 80))
+    min_dist = int(CONFIG["min_beat_gap"] / 0.02)
+    peaks, _ = signal.find_peaks(onset, height=thresh, distance=min_dist)
+    total_dur = len(audio) / sr
+    return [float(p * 0.02) for p in peaks if 3.0 <= p * 0.02 <= total_dur - 3.0][:max_beats]
+
+def detect_video_anchors(video_path: Path, info: dict, max_anchors: int) -> list[float]:
     fps = info["fps"]
+    dur = info["duration"]
     step = max(1, int(round(fps / CONFIG["scan_fps"])))
     actual_fps = fps / step
     cap = cv2.VideoCapture(str(video_path))
@@ -85,75 +112,102 @@ def detect_enemy_drops(video_path, info, target_clips=24):
     peaks.sort(key=lambda x: x[1], reverse=True)
     selected = []
     for t, s in peaks:
-        if all(abs(t - ot) >= CONFIG["min_gap_sec"] for ot, _ in selected):
+        if 2.0 <= t <= dur - 2.0 and all(abs(t - ot) >= CONFIG["min_gap_sec"] for ot, _ in selected):
             selected.append((t, s))
-        if len(selected) >= target_clips: break
+        if len(selected) >= max_anchors: break
     selected.sort()
+    return [t for t, _ in selected]
 
-    clips = []
-    for hit_t, _ in selected:
-        st = max(0.0, hit_t - CONFIG["pre_shot_sec"])
-        en = min(info["duration"], hit_t + CONFIG["post_shot_sec"])
-        if clips and st < clips[-1][1] + 0.05: st = clips[-1][1] + 0.05
-        if en - st >= 1.05: clips.append((st, en, hit_t))
-    return clips
+def build_continuous_segments(v_dur: float, a_dur: float, v_anchors: list[float], a_beats: list[float]):
+    n = min(len(v_anchors), len(a_beats))
+    v_pts, a_pts = v_anchors[:n], a_beats[:n]
+    sw = CONFIG["slowmo_window_sec"]
+
+    pairs = [(0.0, 0.0, False)]
+    for vt, at in zip(v_pts, a_pts):
+        v_s = max(pairs[-1][0] + 0.15, vt - sw * 0.45)
+        v_e = min(v_dur - 0.15, vt + sw * 0.55)
+        slow_out = (v_e - v_s) * 2.15
+        a_s = max(pairs[-1][1] + 0.15, at - slow_out * 0.40)
+        a_e = min(a_dur - 0.25, a_s + slow_out)
+        if v_e > v_s + 0.1 and a_e > a_s + 0.1:
+            pairs.append((v_s, a_s, False))
+            pairs.append((v_e, a_e, True))
+
+    segments = []
+    for i in range(1, len(pairs)):
+        vs, as_, _ = pairs[i - 1]
+        ve, ae, is_slow = pairs[i]
+        if ve > vs + 0.02 and ae > as_ + 0.02:
+            segments.append((vs, ve, as_, ae, is_slow))
+    last_vs, last_as, _ = pairs[-1]
+    if v_dur > last_vs + 0.02 and a_dur > last_as + 0.02:
+        segments.append((last_vs, v_dur, last_as, a_dur, False))
+    return segments
 
 @click.command()
 @click.option("-i", "--input", "input_video", required=True)
+@click.option("-a", "--audio", "input_audio", required=True)
 @click.option("-o", "--output", "output_video", required=True)
-@click.option("--max-clips", default=24)
-def main(input_video, output_video, max_clips):
+@click.option("--max-clips", default=22)
+def main(input_video, input_audio, output_video, max_clips):
     src = Path(input_video).resolve()
+    aud = Path(input_audio).resolve()
     out = Path(output_video).resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
-    info = probe_video(src)
-    clips = detect_enemy_drops(src, info, target_clips=max_clips)
-    print(f"Detected {len(clips)} drops. Rendering on Cloud CPU...")
 
-    tmp = Path(tempfile.mkdtemp(prefix="cloud_pubg_"))
+    v_info = probe_duration(src)
+    a_info = probe_duration(aud)
+    v_dur, a_dur = v_info["duration"], a_info["duration"]
+    print(f"DIRECTOR ZERO-CUT | Video: {v_dur:.2f}s | Audio: {a_dur:.2f}s")
+
+    a_beats = detect_music_beats(aud, max_beats=max_clips)
+    v_anchors = detect_video_anchors(src, v_info, max_anchors=max_clips)
+    segments = build_continuous_segments(v_dur, a_dur, v_anchors, a_beats)
+
+    tmp = Path(tempfile.mkdtemp(prefix="cloud_director_"))
     try:
         chunks = []
-        pts_slow = 1.0 / CONFIG["slowmo_factor"]
         tfps = CONFIG["target_fps"]
-        for i, (st, en, hit_t) in enumerate(clips, 1):
-            c_path = tmp / f"c_{i:02d}.mp4"
-            slow_st = max(0.15, (hit_t - st) - 0.10)
-            slow_en = min((en - st) - 0.05, slow_st + CONFIG["slowmo_window_sec"])
-            end_t = en - st
+        for i, (vs, ve, as_, ae, is_slow) in enumerate(segments, 1):
+            in_len = ve - vs
+            out_len = ae - as_
+            pts_factor = out_len / max(in_len, 1e-4)
+            c_path = tmp / f"seg_{i:03d}.mp4"
+
+            interp = f"minterpolate=fps={tfps}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1," if (is_slow or pts_factor >= 1.35) else f"fps={tfps},"
+            grade = CINEMATIC_GRADE_ACTION if is_slow else CINEMATIC_GRADE_CALM
+
             vf = (
-                f"[0:v]trim=start=0:end={slow_st:.4f},setpts=PTS-STARTPTS,"
-                f"scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2:color=black,fps={tfps},setsar=1[v0];"
-                f"[0:v]trim=start={slow_st:.4f}:end={slow_en:.4f},setpts={pts_slow:.4f}*(PTS-STARTPTS),"
-                f"minterpolate=fps={tfps}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1,"
-                f"scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1[v1];"
-                f"[0:v]trim=start={slow_en:.4f}:end={end_t:.4f},setpts=PTS-STARTPTS,"
-                f"scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2:color=black,fps={tfps},setsar=1[v2];"
-                f"[v0][v1][v2]concat=n=3:v=1:a=0,format=yuv420p[vout]"
+                f"setpts={pts_factor:.5f}*(PTS-STARTPTS),"
+                f"{interp}"
+                f"scale=1920:1080:force_original_aspect_ratio=decrease,"
+                f"pad=1920:1080:(ow-iw)/2:(oh-ih)/2:color=black,"
+                f"{grade},setsar=1,format=yuv420p"
             )
             run_checked([
-                "ffmpeg", "-hide_banner", "-y", "-ss", f"{st:.4f}", "-t", f"{end_t+0.3:.4f}", "-i", str(src),
-                "-an", "-filter_complex", vf, "-map", "[vout]",
+                "ffmpeg", "-hide_banner", "-y",
+                "-ss", f"{vs:.4f}", "-t", f"{in_len:.4f}", "-i", str(src),
+                "-an", "-vf", vf,
                 "-c:v", "libx264", "-threads", "0", "-preset", "veryfast", "-crf", "18", "-r", str(tfps),
                 str(c_path)
             ])
             chunks.append(c_path)
-            print(f"  Rendered {i}/{len(clips)}")
+            print(f"  [{i}/{len(segments)}] {'IMPACT-MOODY' if is_slow else 'CALM-CINEMA'} | {vs:.1f}->{ve:.1f}s")
 
         lst = tmp / "list.txt"
         lst.write_text("\n".join(f"file '{c}'" for c in chunks), encoding="utf-8")
         merged = tmp / "merged.mp4"
         run_checked(["ffmpeg", "-hide_banner", "-y", "-f", "concat", "-safe", "0", "-i", str(lst), "-c", "copy", str(merged)])
-        dur = probe_video(merged)["duration"]
-        if info["has_audio"]:
-            run_checked([
-                "ffmpeg", "-hide_banner", "-y", "-i", str(merged), "-stream_loop", "-1", "-i", str(src),
-                "-filter_complex", f"[1:a]atrim=start=0:end={dur:.4f},asetpts=PTS-STARTPTS,afade=t=out:st={max(0,dur-1.2):.4f}:d=1.2[a]",
-                "-map", "0:v", "-map", "[a]", "-c:v", "copy", "-c:a", "aac", "-b:a", "256k",
-                "-movflags", "+faststart", str(out)
-            ])
-        else:
-            shutil.copy2(merged, out)
-        print(f"CLOUD DONE: {out}")
+
+        # دمج الأغنية كاملة مع Fade-In في البداية و Fade-Out سينمائي في النهاية
+        run_checked([
+            "ffmpeg", "-hide_banner", "-y", "-i", str(merged), "-i", str(aud),
+            "-filter_complex", f"[1:a]afade=t=in:st=0:d=1.2,afade=t=out:st={max(0, a_dur - 2.5):.4f}:d=2.5[a]",
+            "-map", "0:v", "-map", "[a]", "-c:v", "copy", "-c:a", "aac", "-b:a", "256k",
+            "-shortest", "-movflags", "+faststart", str(out)
+        ])
+        print(f"DIRECTOR'S CUT DONE: {out}")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
