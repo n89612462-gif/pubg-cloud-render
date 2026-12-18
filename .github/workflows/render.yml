@@ -1,16 +1,44 @@
-name: PUBG 90FPS Cloud Render
+name: VideoStudio & PUBG 90FPS Cloud Render
 
 on:
   workflow_dispatch:
     inputs:
+      mode:
+        description: 'وضع المعالجة (pubg | whisper | both)'
+        required: true
+        default: 'pubg'
+        type: choice
+        options:
+          - pubg
+          - whisper
+          - both
+      video_file:
+        description: 'اسم ملف الفيديو داخل raw-assets'
+        required: false
+        default: 'QQQ.mp4'
+        type: string
+      audio_file:
+        description: 'اسم ملف الصوت داخل raw-assets'
+        required: false
+        default: 'SSS.m4a'
+        type: string
       max_clips:
-        description: 'عدد اللقطات / النقاط المستهدف'
+        description: 'عدد اللقطات المستهدف'
         required: false
         default: '22'
         type: string
+      whisper_model:
+        description: 'موديل Whisper السحابي (base | small | medium)'
+        required: false
+        default: 'small'
+        type: choice
+        options:
+          - base
+          - small
+          - medium
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   render:
@@ -19,36 +47,61 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python
+      - name: Set up Python with Cache
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+          cache: 'pip'
 
-      - name: Install dependencies
+      - name: Install System & Python dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg file
+          pip install --upgrade pip
           pip install opencv-python-headless numpy soundfile scipy click
+          if [ "${{ inputs.mode }}" = "whisper" ] || [ "${{ inputs.mode }}" = "both" ]; then
+            pip install faster-whisper
+          fi
 
-      - name: Download Video and Audio from Release
+      - name: Download Assets from Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p input output
-          gh release download raw-assets --pattern "QQQ.mp4" --dir input --clobber
-          gh release download raw-assets --pattern "SSS.m4a" --dir input --clobber
-          mv input/QQQ.mp4 input/video.mp4
-          mv input/SSS.m4a input/raw_audio
+          gh release download raw-assets --pattern "${{ inputs.video_file }}" --dir input --clobber
+          mv "input/${{ inputs.video_file }}" input/video.mp4
+          if [ "${{ inputs.mode }}" = "pubg" ] || [ "${{ inputs.mode }}" = "both" ]; then
+            gh release download raw-assets --pattern "${{ inputs.audio_file }}" --dir input --clobber
+            mv "input/${{ inputs.audio_file }}" input/raw_audio
+            ffmpeg -y -i input/raw_audio -ac 2 -ar 44100 input/music.wav -loglevel error
+          fi
           ls -lh input/
-          file input/video.mp4
-          ffmpeg -y -i input/raw_audio -ac 2 -ar 44100 input/music.wav
 
-      - name: Run Director Cut Zero-Cut Engine
+      - name: Run PUBG Director Cut Engine
+        if: inputs.mode == 'pubg' || inputs.mode == 'both'
         run: |
           python pubg_cloud_engine.py -i input/video.mp4 -a input/music.wav -o output/final_directors_cut.mp4 --max-clips "${{ inputs.max_clips }}"
 
-      - name: Upload Final Video
+      - name: Run Cloud Whisper Transcription
+        if: inputs.mode == 'whisper' || inputs.mode == 'both'
+        run: |
+          python3 - << 'PY'
+          from faster_whisper import WhisperModel
+          import subprocess
+          subprocess.run(["ffmpeg", "-y", "-i", "input/video.mp4", "-ar", "16000", "-ac", "1", "input/speech.wav", "-loglevel", "error"], check=True)
+          model = WhisperModel("${{ inputs.whisper_model }}", device="cpu", compute_type="int8")
+          segments, _ = model.transcribe("input/speech.wav", language="ar")
+          def fmt(t):
+              h, r = divmod(t, 3600); m, s = divmod(r, 60)
+              return f"{int(h):02d}:{int(m):02d}:{int(s):02d},{int((t-int(t))*1000):03d}"
+          with open("output/cloud_transcript.srt", "w", encoding="utf-8") as f:
+              for i, seg in enumerate(segments, 1):
+                  f.write(f"{i}\n{fmt(seg.start)} --> {fmt(seg.end)}\n{seg.text.strip()}\n\n")
+          print("Cloud SRT ready.")
+          PY
+
+      - name: Upload Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: final-directors-cut
-          path: output/final_directors_cut.mp4
+          name: videostudio-cloud-output
+          path: output/
