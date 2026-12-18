@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
-import json, shutil, tempfile, subprocess
+import json, os, shutil, tempfile, subprocess, time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 import cv2
 import numpy as np
@@ -17,15 +18,15 @@ CONFIG = {
     "max_anchors": 22,
 }
 
-# الهوية اللونية السينمائية الحزينة (Cold Moody Film Look + Vignette)
+# الهوية اللونية السينمائية (Cold Moody Film Look + Vignette)
 CINEMATIC_GRADE_ACTION = (
-    "eq=contrast=1.12:brightness=-0.02:saturation=0.86,"
-    "colorbalance=rs=-0.04:gs=-0.01:bs=0.06:rm=0.00:gm=0.00:bm=0.02,"
-    "vignette=PI/4.8"
+    "eq=contrast=1.10:brightness=-0.015:saturation=0.88,"
+    "colorbalance=rs=-0.03:gs=-0.01:bs=0.05:rm=0.00:gm=0.00:bm=0.02,"
+    "vignette=PI/4.6"
 )
 CINEMATIC_GRADE_CALM = (
-    "eq=contrast=1.08:brightness=-0.04:saturation=0.72,"
-    "colorbalance=rs=-0.06:gs=-0.02:bs=0.09:rm=-0.02:gm=0.00:bm=0.04,"
+    "eq=contrast=1.06:brightness=-0.03:saturation=0.76,"
+    "colorbalance=rs=-0.05:gs=-0.015:bs=0.07:rm=-0.015:gm=0.00:bm=0.03,"
     "vignette=PI/4.2"
 )
 
@@ -73,33 +74,37 @@ def detect_video_anchors(video_path: Path, info: dict, max_anchors: int) -> list
     actual_fps = fps / step
     cap = cv2.VideoCapture(str(video_path))
     w, h = int(cap.get(3)), int(cap.get(4))
-    cx1, cx2, cy1, cy2 = int(w*0.43), int(w*0.57), int(h*0.39), int(h*0.61)
-    bx1, bx2, by1, by2 = int(w*0.25), int(w*0.75), int(h*0.08), int(h*0.32)
-    kx1, kx2, ky1, ky2 = int(w*0.02), int(w*0.32), int(h*0.14), int(h*0.36)
+    cx1, cx2, cy1, cy2 = int(w * 0.43), int(w * 0.57), int(h * 0.39), int(h * 0.61)
+    bx1, bx2, by1, by2 = int(w * 0.25), int(w * 0.75), int(h * 0.08), int(h * 0.32)
+    kx1, kx2, ky1, ky2 = int(w * 0.02), int(w * 0.32), int(h * 0.14), int(h * 0.36)
 
     prev_b, prev_k, prev_hit = None, None, 0.0
     times, visual, idx = [], [], 0
     while True:
         ok, frame = cap.read()
-        if not ok: break
+        if not ok:
+            break
         if idx % step == 0:
             center = frame[cy1:cy2, cx1:cx2]
             hsv = cv2.cvtColor(center, cv2.COLOR_BGR2HSV)
-            r1 = cv2.inRange(hsv, np.array([0,105,115]), np.array([13,255,255]))
-            r2 = cv2.inRange(hsv, np.array([164,105,115]), np.array([180,255,255]))
-            gold = cv2.inRange(hsv, np.array([14,85,140]), np.array([40,255,255]))
-            area = max(1, center.shape[0]*center.shape[1])
-            hit = ((np.count_nonzero(r1)+np.count_nonzero(r2))*2.1 + np.count_nonzero(gold)*1.3) / area
+            r1 = cv2.inRange(hsv, np.array([0, 105, 115]), np.array([13, 255, 255]))
+            r2 = cv2.inRange(hsv, np.array([164, 105, 115]), np.array([180, 255, 255]))
+            gold = cv2.inRange(hsv, np.array([14, 85, 140]), np.array([40, 255, 255]))
+            area = max(1, center.shape[0] * center.shape[1])
+            hit = ((np.count_nonzero(r1) + np.count_nonzero(r2)) * 2.1 + np.count_nonzero(gold) * 1.3) / area
             hit_spike = max(0.0, hit - prev_hit)
             prev_hit = hit
+
             b = cv2.cvtColor(frame[by1:by2, bx1:bx2], cv2.COLOR_BGR2GRAY)
-            bd = float(np.mean(cv2.absdiff(b, prev_b)))/255.0 if prev_b is not None else 0.0
+            bd = float(np.mean(cv2.absdiff(b, prev_b))) / 255.0 if prev_b is not None else 0.0
             prev_b = b
+
             k = cv2.cvtColor(frame[ky1:ky2, kx1:kx2], cv2.COLOR_BGR2GRAY)
-            kd = float(np.mean(cv2.absdiff(k, prev_k)))/255.0 if prev_k is not None else 0.0
+            kd = float(np.mean(cv2.absdiff(k, prev_k))) / 255.0 if prev_k is not None else 0.0
             prev_k = k
+
             times.append(idx / fps)
-            visual.append(min(1.5, hit_spike*9.5 + bd*2.8 + kd*1.8))
+            visual.append(min(1.5, hit_spike * 9.5 + bd * 2.8 + kd * 1.8))
         idx += 1
     cap.release()
 
@@ -107,14 +112,18 @@ def detect_video_anchors(video_path: Path, info: dict, max_anchors: int) -> list
     pos = score[score > 0.015]
     thresh = float(np.percentile(pos, 60)) if pos.size else 0.05
     rad = max(1, int(round(actual_fps * 0.25)))
-    peaks = [(float(times[i]), float(score[i])) for i in range(1, len(score)-1)
-             if score[i] >= thresh and score[i] >= np.max(score[max(0,i-rad):min(len(score),i+rad+1)])]
+    peaks = [
+        (float(times[i]), float(score[i]))
+        for i in range(1, len(score) - 1)
+        if score[i] >= thresh and score[i] >= np.max(score[max(0, i - rad):min(len(score), i + rad + 1)])
+    ]
     peaks.sort(key=lambda x: x[1], reverse=True)
     selected = []
     for t, s in peaks:
         if 2.0 <= t <= dur - 2.0 and all(abs(t - ot) >= CONFIG["min_gap_sec"] for ot, _ in selected):
             selected.append((t, s))
-        if len(selected) >= max_anchors: break
+        if len(selected) >= max_anchors:
+            break
     selected.sort()
     return [t for t, _ in selected]
 
@@ -145,12 +154,54 @@ def build_continuous_segments(v_dur: float, a_dur: float, v_anchors: list[float]
         segments.append((last_vs, v_dur, last_as, a_dur, False))
     return segments
 
+def render_segment(args):
+    i, total, src, tmp, seg, tfps = args
+    vs, ve, as_, ae, is_slow = seg
+    in_len = ve - vs
+    out_len = ae - as_
+    pts_factor = out_len / max(in_len, 1e-4)
+    c_path = tmp / f"seg_{i:03d}.mp4"
+
+    # وضع scale قبل minterpolate لتسريع المعالجة + scd=none لتقليل الـ Ghosting في ألعاب FPS
+    scale_pad = (
+        "scale=1920:1080:force_original_aspect_ratio=decrease,"
+        "pad=1920:1080:(ow-iw)/2:(oh-ih)/2:color=black,"
+    )
+    if is_slow or pts_factor >= 1.35:
+        interp = f"minterpolate=fps={tfps}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1:scd=none,"
+        grade = CINEMATIC_GRADE_ACTION
+        tag = "IMPACT-90FPS"
+    else:
+        interp = f"fps={tfps},"
+        grade = CINEMATIC_GRADE_CALM
+        tag = "CALM-CINEMA"
+
+    vf = (
+        f"setpts={pts_factor:.5f}*(PTS-STARTPTS),"
+        f"{scale_pad}"
+        f"{interp}"
+        f"{grade},setsar=1,format=yuv420p"
+    )
+
+    run_checked([
+        "ffmpeg", "-hide_banner", "-y",
+        "-ss", f"{vs:.4f}", "-t", f"{in_len:.4f}", "-i", str(src),
+        "-an", "-vf", vf,
+        "-t", f"{out_len:.4f}",
+        "-fps_mode", "cfr", "-r", str(tfps),
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+        str(c_path)
+    ])
+    return i, c_path, f"  [{i}/{total}] {tag} | {vs:.1f}->{ve:.1f}s (out {out_len:.2f}s)"
+
 @click.command()
 @click.option("-i", "--input", "input_video", required=True)
 @click.option("-a", "--audio", "input_audio", required=True)
 @click.option("-o", "--output", "output_video", required=True)
-@click.option("--max-clips", default=22)
-def main(input_video, input_audio, output_video, max_clips):
+@click.option("--max-clips", default=22, type=int)
+@click.option("--workers", default=0, type=int, help="عدد المسارات المتوازية (0 = تلقائي)")
+def main(input_video, input_audio, output_video, max_clips, workers):
+    t0 = time.time()
     src = Path(input_video).resolve()
     aud = Path(input_audio).resolve()
     out = Path(output_video).resolve()
@@ -159,55 +210,47 @@ def main(input_video, input_audio, output_video, max_clips):
     v_info = probe_duration(src)
     a_info = probe_duration(aud)
     v_dur, a_dur = v_info["duration"], a_info["duration"]
-    print(f"DIRECTOR ZERO-CUT | Video: {v_dur:.2f}s | Audio: {a_dur:.2f}s")
+    print(f"PRO CLOUD DIRECTOR | Video: {v_dur:.2f}s ({v_info['fps']:.1f}fps) | Audio: {a_dur:.2f}s")
 
     a_beats = detect_music_beats(aud, max_beats=max_clips)
     v_anchors = detect_video_anchors(src, v_info, max_anchors=max_clips)
     segments = build_continuous_segments(v_dur, a_dur, v_anchors, a_beats)
 
+    n_workers = workers if workers > 0 else max(1, min(4, os.cpu_count() or 2))
+    print(f"Detected {len(a_beats)} beats & {len(v_anchors)} anchors -> {len(segments)} segments | Workers: {n_workers}")
+
     tmp = Path(tempfile.mkdtemp(prefix="cloud_director_"))
     try:
-        chunks = []
         tfps = CONFIG["target_fps"]
-        for i, (vs, ve, as_, ae, is_slow) in enumerate(segments, 1):
-            in_len = ve - vs
-            out_len = ae - as_
-            pts_factor = out_len / max(in_len, 1e-4)
-            c_path = tmp / f"seg_{i:03d}.mp4"
+        tasks = [(i, len(segments), src, tmp, seg, tfps) for i, seg in enumerate(segments, 1)]
+        results = {}
+        with ThreadPoolExecutor(max_workers=n_workers) as pool:
+            futs = [pool.submit(render_segment, t) for t in tasks]
+            for fut in as_completed(futs):
+                i, c_path, msg = fut.result()
+                results[i] = c_path
+                print(msg)
 
-            interp = f"minterpolate=fps={tfps}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1," if (is_slow or pts_factor >= 1.35) else f"fps={tfps},"
-            grade = CINEMATIC_GRADE_ACTION if is_slow else CINEMATIC_GRADE_CALM
-
-            vf = (
-                f"setpts={pts_factor:.5f}*(PTS-STARTPTS),"
-                f"{interp}"
-                f"scale=1920:1080:force_original_aspect_ratio=decrease,"
-                f"pad=1920:1080:(ow-iw)/2:(oh-ih)/2:color=black,"
-                f"{grade},setsar=1,format=yuv420p"
-            )
-            run_checked([
-                "ffmpeg", "-hide_banner", "-y",
-                "-ss", f"{vs:.4f}", "-t", f"{in_len:.4f}", "-i", str(src),
-                "-an", "-vf", vf,
-                "-c:v", "libx264", "-threads", "0", "-preset", "veryfast", "-crf", "18", "-r", str(tfps),
-                str(c_path)
-            ])
-            chunks.append(c_path)
-            print(f"  [{i}/{len(segments)}] {'IMPACT-MOODY' if is_slow else 'CALM-CINEMA'} | {vs:.1f}->{ve:.1f}s")
-
+        chunks = [results[i] for i in sorted(results)]
         lst = tmp / "list.txt"
         lst.write_text("\n".join(f"file '{c}'" for c in chunks), encoding="utf-8")
         merged = tmp / "merged.mp4"
         run_checked(["ffmpeg", "-hide_banner", "-y", "-f", "concat", "-safe", "0", "-i", str(lst), "-c", "copy", str(merged)])
 
-        # دمج الأغنية كاملة مع Fade-In في البداية و Fade-Out سينمائي في النهاية
+        # دمج الصوت مع Fade سينمائي + موازنة صوتية (loudnorm) تمنع التشويش عند البيس
+        af = (
+            f"afade=t=in:st=0:d=1.2,"
+            f"afade=t=out:st={max(0, a_dur - 2.5):.4f}:d=2.5,"
+            f"loudnorm=I=-14:TP=-1.5:LRA=11"
+        )
         run_checked([
             "ffmpeg", "-hide_banner", "-y", "-i", str(merged), "-i", str(aud),
-            "-filter_complex", f"[1:a]afade=t=in:st=0:d=1.2,afade=t=out:st={max(0, a_dur - 2.5):.4f}:d=2.5[a]",
+            "-filter_complex", f"[1:a]{af}[a]",
             "-map", "0:v", "-map", "[a]", "-c:v", "copy", "-c:a", "aac", "-b:a", "256k",
             "-shortest", "-movflags", "+faststart", str(out)
         ])
-        print(f"DIRECTOR'S CUT DONE: {out}")
+        elapsed = time.time() - t0
+        print(f"DIRECTOR'S CUT DONE in {elapsed:.1f}s -> {out}")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
