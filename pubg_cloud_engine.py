@@ -18,7 +18,6 @@ CONFIG = {
     "max_anchors": 22,
 }
 
-# الهوية اللونية السينمائية (Cold Moody Film Look + Vignette)
 CINEMATIC_GRADE_ACTION = (
     "eq=contrast=1.10:brightness=-0.015:saturation=0.88,"
     "colorbalance=rs=-0.03:gs=-0.01:bs=0.05:rm=0.00:gm=0.00:bm=0.02,"
@@ -148,21 +147,20 @@ def build_continuous_segments(v_dur: float, a_dur: float, v_anchors: list[float]
         vs, as_, _ = pairs[i - 1]
         ve, ae, is_slow = pairs[i]
         if ve > vs + 0.02 and ae > as_ + 0.02:
-            segments.append((vs, ve, as_, ae, is_slow))
+            segments.append({"vs": vs, "ve": ve, "as": as_, "ae": ae, "is_slow": bool(is_slow)})
     last_vs, last_as, _ = pairs[-1]
     if v_dur > last_vs + 0.02 and a_dur > last_as + 0.02:
-        segments.append((last_vs, v_dur, last_as, a_dur, False))
+        segments.append({"vs": last_vs, "ve": v_dur, "as": last_as, "ae": a_dur, "is_slow": False})
     return segments
 
 def render_segment(args):
-    i, total, src, tmp, seg, tfps = args
-    vs, ve, as_, ae, is_slow = seg
+    idx, total, src, out_dir, seg, tfps = args
+    vs, ve, as_, ae, is_slow = seg["vs"], seg["ve"], seg["as"], seg["ae"], seg["is_slow"]
     in_len = ve - vs
     out_len = ae - as_
     pts_factor = out_len / max(in_len, 1e-4)
-    c_path = tmp / f"seg_{i:03d}.mp4"
+    c_path = out_dir / f"seg_{idx:03d}.mp4"
 
-    # وضع scale قبل minterpolate لتسريع المعالجة + scd=none لتقليل الـ Ghosting في ألعاب FPS
     scale_pad = (
         "scale=1920:1080:force_original_aspect_ratio=decrease,"
         "pad=1920:1080:(ow-iw)/2:(oh-ih)/2:color=black,"
@@ -192,52 +190,76 @@ def render_segment(args):
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
         str(c_path)
     ])
-    return i, c_path, f"  [{i}/{total}] {tag} | {vs:.1f}->{ve:.1f}s (out {out_len:.2f}s)"
+    return idx, c_path, f"  [{idx}/{total}] {tag} | {vs:.1f}->{ve:.1f}s (out {out_len:.2f}s)"
 
 @click.command()
-@click.option("-i", "--input", "input_video", required=True)
-@click.option("-a", "--audio", "input_audio", required=True)
-@click.option("-o", "--output", "output_video", required=True)
+@click.option("--stage", default="all", type=click.Choice(["all", "plan", "worker", "merge"]))
+@click.option("-i", "--input", "input_video", required=False)
+@click.option("-a", "--audio", "input_audio", required=False)
+@click.option("-o", "--output", "output_video", required=False)
+@click.option("--plan-file", default="plan.json")
+@click.option("--segments-dir", default="segments")
+@click.option("--worker-id", default=0, type=int)
+@click.option("--num-workers", default=1, type=int)
 @click.option("--max-clips", default=22, type=int)
-@click.option("--workers", default=0, type=int, help="عدد المسارات المتوازية (0 = تلقائي)")
-def main(input_video, input_audio, output_video, max_clips, workers):
+@click.option("--workers", default=0, type=int)
+def main(stage, input_video, input_audio, output_video, plan_file, segments_dir, worker_id, num_workers, max_clips, workers):
     t0 = time.time()
-    src = Path(input_video).resolve()
-    aud = Path(input_audio).resolve()
-    out = Path(output_video).resolve()
-    out.parent.mkdir(parents=True, exist_ok=True)
+    tfps = CONFIG["target_fps"]
 
-    v_info = probe_duration(src)
-    a_info = probe_duration(aud)
-    v_dur, a_dur = v_info["duration"], a_info["duration"]
-    print(f"PRO CLOUD DIRECTOR | Video: {v_dur:.2f}s ({v_info['fps']:.1f}fps) | Audio: {a_dur:.2f}s")
+    if stage == "plan":
+        src = Path(input_video).resolve()
+        aud = Path(input_audio).resolve()
+        v_info = probe_duration(src)
+        a_info = probe_duration(aud)
+        a_beats = detect_music_beats(aud, max_beats=max_clips)
+        v_anchors = detect_video_anchors(src, v_info, max_anchors=max_clips)
+        segments = build_continuous_segments(v_info["duration"], a_info["duration"], v_anchors, a_beats)
+        Path(plan_file).write_text(json.dumps({
+            "v_dur": v_info["duration"],
+            "a_dur": a_info["duration"],
+            "beats": len(a_beats),
+            "anchors": len(v_anchors),
+            "segments": segments
+        }, indent=2), encoding="utf-8")
+        print(f"PLAN READY: {len(segments)} segments saved to {plan_file} ({time.time()-t0:.1f}s)")
+        return
 
-    a_beats = detect_music_beats(aud, max_beats=max_clips)
-    v_anchors = detect_video_anchors(src, v_info, max_anchors=max_clips)
-    segments = build_continuous_segments(v_dur, a_dur, v_anchors, a_beats)
-
-    n_workers = workers if workers > 0 else max(1, min(4, os.cpu_count() or 2))
-    print(f"Detected {len(a_beats)} beats & {len(v_anchors)} anchors -> {len(segments)} segments | Workers: {n_workers}")
-
-    tmp = Path(tempfile.mkdtemp(prefix="cloud_director_"))
-    try:
-        tfps = CONFIG["target_fps"]
-        tasks = [(i, len(segments), src, tmp, seg, tfps) for i, seg in enumerate(segments, 1)]
-        results = {}
-        with ThreadPoolExecutor(max_workers=n_workers) as pool:
-            futs = [pool.submit(render_segment, t) for t in tasks]
+    if stage == "worker":
+        src = Path(input_video).resolve()
+        out_dir = Path(segments_dir).resolve()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        plan = json.loads(Path(plan_file).read_text(encoding="utf-8"))
+        segments = plan["segments"]
+        my_tasks = [
+            (i, len(segments), src, out_dir, seg, tfps)
+            for i, seg in enumerate(segments, 1)
+            if (i - 1) % num_workers == worker_id
+        ]
+        n_threads = workers if workers > 0 else max(1, min(4, os.cpu_count() or 2))
+        print(f"WORKER {worker_id+1}/{num_workers} | Assigned {len(my_tasks)}/{len(segments)} segments | Threads: {n_threads}")
+        with ThreadPoolExecutor(max_workers=n_threads) as pool:
+            futs = [pool.submit(render_segment, t) for t in my_tasks]
             for fut in as_completed(futs):
-                i, c_path, msg = fut.result()
-                results[i] = c_path
+                _, _, msg = fut.result()
                 print(msg)
+        print(f"WORKER {worker_id+1} DONE in {time.time()-t0:.1f}s")
+        return
 
-        chunks = [results[i] for i in sorted(results)]
-        lst = tmp / "list.txt"
-        lst.write_text("\n".join(f"file '{c}'" for c in chunks), encoding="utf-8")
-        merged = tmp / "merged.mp4"
+    if stage == "merge":
+        aud = Path(input_audio).resolve()
+        out = Path(output_video).resolve()
+        out.parent.mkdir(parents=True, exist_ok=True)
+        plan = json.loads(Path(plan_file).read_text(encoding="utf-8"))
+        a_dur = plan["a_dur"]
+        seg_dir = Path(segments_dir).resolve()
+        chunks = sorted(seg_dir.glob("seg_*.mp4"))
+        if not chunks:
+            raise RuntimeError(f"No segments found in {seg_dir}")
+        lst = seg_dir / "list.txt"
+        lst.write_text("\n".join(f"file '{c.resolve()}'" for c in chunks), encoding="utf-8")
+        merged = seg_dir / "merged.mp4"
         run_checked(["ffmpeg", "-hide_banner", "-y", "-f", "concat", "-safe", "0", "-i", str(lst), "-c", "copy", str(merged)])
-
-        # دمج الصوت مع Fade سينمائي + موازنة صوتية (loudnorm) تمنع التشويش عند البيس
         af = (
             f"afade=t=in:st=0:d=1.2,"
             f"afade=t=out:st={max(0, a_dur - 2.5):.4f}:d=2.5,"
@@ -249,8 +271,43 @@ def main(input_video, input_audio, output_video, max_clips, workers):
             "-map", "0:v", "-map", "[a]", "-c:v", "copy", "-c:a", "aac", "-b:a", "256k",
             "-shortest", "-movflags", "+faststart", str(out)
         ])
-        elapsed = time.time() - t0
-        print(f"DIRECTOR'S CUT DONE in {elapsed:.1f}s -> {out}")
+        print(f"MERGE DONE ({len(chunks)} chunks) in {time.time()-t0:.1f}s -> {out}")
+        return
+
+    # الوضع المحلي الموحد (all)
+    src = Path(input_video).resolve()
+    aud = Path(input_audio).resolve()
+    out = Path(output_video).resolve()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    v_info = probe_duration(src)
+    a_info = probe_duration(aud)
+    a_beats = detect_music_beats(aud, max_beats=max_clips)
+    v_anchors = detect_video_anchors(src, v_info, max_anchors=max_clips)
+    segments = build_continuous_segments(v_info["duration"], a_info["duration"], v_anchors, a_beats)
+    tmp = Path(tempfile.mkdtemp(prefix="cloud_director_"))
+    try:
+        n_threads = workers if workers > 0 else max(1, min(4, os.cpu_count() or 2))
+        tasks = [(i, len(segments), src, tmp, seg, tfps) for i, seg in enumerate(segments, 1)]
+        with ThreadPoolExecutor(max_workers=n_threads) as pool:
+            for fut in as_completed([pool.submit(render_segment, t) for t in tasks]):
+                print(fut.result()[2])
+        chunks = sorted(tmp.glob("seg_*.mp4"))
+        lst = tmp / "list.txt"
+        lst.write_text("\n".join(f"file '{c}'" for c in chunks), encoding="utf-8")
+        merged = tmp / "merged.mp4"
+        run_checked(["ffmpeg", "-hide_banner", "-y", "-f", "concat", "-safe", "0", "-i", str(lst), "-c", "copy", str(merged)])
+        af = (
+            f"afade=t=in:st=0:d=1.2,"
+            f"afade=t=out:st={max(0, a_info['duration'] - 2.5):.4f}:d=2.5,"
+            f"loudnorm=I=-14:TP=-1.5:LRA=11"
+        )
+        run_checked([
+            "ffmpeg", "-hide_banner", "-y", "-i", str(merged), "-i", str(aud),
+            "-filter_complex", f"[1:a]{af}[a]",
+            "-map", "0:v", "-map", "[a]", "-c:v", "copy", "-c:a", "aac", "-b:a", "256k",
+            "-shortest", "-movflags", "+faststart", str(out)
+        ])
+        print(f"DIRECTOR'S CUT DONE in {time.time()-t0:.1f}s -> {out}")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

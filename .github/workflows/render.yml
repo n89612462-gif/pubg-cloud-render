@@ -1,4 +1,4 @@
-name: VideoStudio & PUBG 90FPS Cloud Render
+name: VideoStudio 6-Node Distributed Cloud Render
 
 on:
   workflow_dispatch:
@@ -28,7 +28,7 @@ on:
         default: '22'
         type: string
       whisper_model:
-        description: 'موديل Whisper السحابي (base | small | medium)'
+        description: 'موديل Whisper السحابي'
         required: false
         default: 'small'
         type: choice
@@ -41,54 +41,132 @@ permissions:
   contents: write
 
 jobs:
-  render:
+  # 1. الخادم المخطِّط: يحلل الفيديو والصوت ويوزع الخطة على 6 خوادم
+  plan:
+    if: inputs.mode == 'pubg' || inputs.mode == 'both'
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python with Cache
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
           cache: 'pip'
-
-      - name: Install System & Python dependencies
+      - name: Install dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y ffmpeg file
-          pip install --upgrade pip
+          sudo apt-get update && sudo apt-get install -y ffmpeg
           pip install opencv-python-headless numpy soundfile scipy click
-          if [ "${{ inputs.mode }}" = "whisper" ] || [ "${{ inputs.mode }}" = "both" ]; then
-            pip install faster-whisper
-          fi
+      - name: Download Assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p input
+          gh release download raw-assets --pattern "${{ inputs.video_file }}" --dir input --clobber
+          gh release download raw-assets --pattern "${{ inputs.audio_file }}" --dir input --clobber
+          mv "input/${{ inputs.video_file }}" input/video.mp4
+          ffmpeg -y -i "input/${{ inputs.audio_file }}" -ac 2 -ar 44100 input/music.wav -loglevel error
+      - name: Generate Render Plan
+        run: |
+          python pubg_cloud_engine.py --stage plan -i input/video.mp4 -a input/music.wav --plan-file plan.json --max-clips "${{ inputs.max_clips }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: render-plan
+          path: plan.json
 
-      - name: Download Assets from Release
+  # 2. ستة خوادم رندر متوازية تعمل في نفس اللحظة
+  render-workers:
+    if: inputs.mode == 'pubg' || inputs.mode == 'both'
+    needs: plan
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        worker_id: [0, 1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+      - name: Install dependencies
+        run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg
+          pip install opencv-python-headless numpy soundfile scipy click
+      - uses: actions/download-artifact@v4
+        with:
+          name: render-plan
+      - name: Download Video
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p input segments
+          gh release download raw-assets --pattern "${{ inputs.video_file }}" --dir input --clobber
+          mv "input/${{ inputs.video_file }}" input/video.mp4
+      - name: Render Assigned Segments
+        run: |
+          python pubg_cloud_engine.py --stage worker -i input/video.mp4 --plan-file plan.json --segments-dir segments --worker-id ${{ matrix.worker_id }} --num-workers 6
+      - uses: actions/upload-artifact@v4
+        with:
+          name: segments-worker-${{ matrix.worker_id }}
+          path: segments/seg_*.mp4
+
+  # 3. الخادم المجمِّع: يدمج المقاطع الـ 22 مع الصوت النهائي بدون إعادة ترميز
+  merge:
+    if: inputs.mode == 'pubg' || inputs.mode == 'both'
+    needs: [plan, render-workers]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+      - name: Install dependencies
+        run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg
+          pip install opencv-python-headless numpy soundfile scipy click
+      - uses: actions/download-artifact@v4
+        with:
+          name: render-plan
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: segments-worker-*
+          path: segments
+          merge-multiple: true
+      - name: Download Audio & Merge Final Video
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p input output
+          gh release download raw-assets --pattern "${{ inputs.audio_file }}" --dir input --clobber
+          ffmpeg -y -i "input/${{ inputs.audio_file }}" -ac 2 -ar 44100 input/music.wav -loglevel error
+          python pubg_cloud_engine.py --stage merge -a input/music.wav --plan-file plan.json --segments-dir segments -o output/final_directors_cut.mp4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: final-directors-cut
+          path: output/final_directors_cut.mp4
+
+  # 4. خادم مستقل لتفريغ الصوت سحابياً (يعمل بالتوازي عند اختيار whisper أو both)
+  cloud-whisper:
+    if: inputs.mode == 'whisper' || inputs.mode == 'both'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+      - name: Install FFmpeg & Faster-Whisper
+        run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg
+          pip install faster-whisper
+      - name: Download Video & Transcribe
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p input output
           gh release download raw-assets --pattern "${{ inputs.video_file }}" --dir input --clobber
-          mv "input/${{ inputs.video_file }}" input/video.mp4
-          if [ "${{ inputs.mode }}" = "pubg" ] || [ "${{ inputs.mode }}" = "both" ]; then
-            gh release download raw-assets --pattern "${{ inputs.audio_file }}" --dir input --clobber
-            mv "input/${{ inputs.audio_file }}" input/raw_audio
-            ffmpeg -y -i input/raw_audio -ac 2 -ar 44100 input/music.wav -loglevel error
-          fi
-          ls -lh input/
-
-      - name: Run PUBG Director Cut Engine
-        if: inputs.mode == 'pubg' || inputs.mode == 'both'
-        run: |
-          python pubg_cloud_engine.py -i input/video.mp4 -a input/music.wav -o output/final_directors_cut.mp4 --max-clips "${{ inputs.max_clips }}"
-
-      - name: Run Cloud Whisper Transcription
-        if: inputs.mode == 'whisper' || inputs.mode == 'both'
-        run: |
+          ffmpeg -y -i "input/${{ inputs.video_file }}" -ar 16000 -ac 1 input/speech.wav -loglevel error
           python3 - << 'PY'
           from faster_whisper import WhisperModel
-          import subprocess
-          subprocess.run(["ffmpeg", "-y", "-i", "input/video.mp4", "-ar", "16000", "-ac", "1", "input/speech.wav", "-loglevel", "error"], check=True)
           model = WhisperModel("${{ inputs.whisper_model }}", device="cpu", compute_type="int8")
           segments, _ = model.transcribe("input/speech.wav", language="ar")
           def fmt(t):
@@ -97,11 +175,8 @@ jobs:
           with open("output/cloud_transcript.srt", "w", encoding="utf-8") as f:
               for i, seg in enumerate(segments, 1):
                   f.write(f"{i}\n{fmt(seg.start)} --> {fmt(seg.end)}\n{seg.text.strip()}\n\n")
-          print("Cloud SRT ready.")
           PY
-
-      - name: Upload Artifacts
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
-          name: videostudio-cloud-output
-          path: output/
+          name: cloud-transcript-srt
+          path: output/cloud_transcript.srt
