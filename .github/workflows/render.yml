@@ -168,6 +168,22 @@ jobs:
         with:
           name: final-directors-cut
           path: output/final_directors_cut.mp4
+      - name: Publish Direct MP4 to GitHub Release
+        if: ${{ success() }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="render-${{ github.run_number }}"
+          TITLE="VideoStudio Render #${{ github.run_number }}"
+          FILES="output/final_directors_cut.mp4"
+          if [ -f output/qc_report.json ]; then
+            FILES="$FILES output/qc_report.json"
+          fi
+          gh release create "$TAG" $FILES \
+            --title "$TITLE" \
+            --notes "Direct MP4 output + QC report for run #${{ github.run_number }}." \
+            --latest=false || \
+          gh release upload "$TAG" $FILES --clobber
 
   cloud-whisper:
     if: inputs.mode == 'whisper' || inputs.mode == 'both'
