@@ -191,17 +191,58 @@ jobs:
           gh release download raw-assets --pattern "${{ inputs.video_file }}" --dir input --clobber
           ffmpeg -y -i "input/${{ inputs.video_file }}" -ar 16000 -ac 1 input/speech.wav -loglevel error
           python3 - << 'PY'
+          import json
           from faster_whisper import WhisperModel
-          model = WhisperModel("${{ inputs.whisper_model }}", device="cpu", compute_type="int8")
-          segments, _ = model.transcribe("input/speech.wav", language="ar")
+
+          model_name = "${{ inputs.whisper_model }}"
+          model = WhisperModel(model_name, device="cpu", compute_type="int8")
+          segments, info = model.transcribe(
+              "input/speech.wav",
+              language="ar",
+              word_timestamps=True,
+              vad_filter=True,
+          )
           def fmt(t):
-              h, r = divmod(t, 3600); m, s = divmod(r, 60)
+              h, r = divmod(max(0.0, t), 3600); m, s = divmod(r, 60)
               return f"{int(h):02d}:{int(m):02d}:{int(s):02d},{int((t-int(t))*1000):03d}"
+
+          pack = {
+              "model": model_name,
+              "language": getattr(info, "language", "ar"),
+              "duration": round(float(getattr(info, "duration", 0.0)), 3),
+              "segments": [],
+          }
           with open("output/cloud_transcript.srt", "w", encoding="utf-8") as f:
               for i, seg in enumerate(segments, 1):
-                  f.write(f"{i}\n{fmt(seg.start)} --> {fmt(seg.end)}\n{seg.text.strip()}\n\n")
+                  txt = seg.text.strip()
+                  words = [
+                      {
+                          "word": w.word,
+                          "start": round(float(w.start), 3),
+                          "end": round(float(w.end), 3),
+                          "probability": round(float(w.probability), 3),
+                      }
+                      for w in (seg.words or [])
+                  ]
+                  f.write(f"{i}\n{fmt(seg.start)} --> {fmt(seg.end)}\n{txt}\n\n")
+                  pack["segments"].append({
+                      "id": i,
+                      "start": round(float(seg.start), 3),
+                      "end": round(float(seg.end), 3),
+                      "text": txt,
+                      "avg_logprob": round(float(getattr(seg, "avg_logprob", 0.0)), 4),
+                      "no_speech_prob": round(float(getattr(seg, "no_speech_prob", 0.0)), 4),
+                      "words": words,
+                  })
+                  print(f"  [{i}] {seg.start:.2f}->{seg.end:.2f}s ({len(words)}w) {txt}", flush=True)
+
+          with open("output/transcript_words.json", "w", encoding="utf-8") as jf:
+              json.dump(pack, jf, ensure_ascii=False, indent=2)
+          print(f"WHISPER DONE: {len(pack['segments'])} segs -> srt + transcript_words.json", flush=True)
           PY
       - uses: actions/upload-artifact@v4
         with:
           name: cloud-transcript-srt
-          path: output/cloud_transcript.srt
+          path: |
+            output/cloud_transcript.srt
+            output/transcript_words.json

@@ -543,11 +543,12 @@ def render_segment(args):
         tag = "T1-BEAT" if tier == 1 else "CALM"
 
     if has_audio:
-        speed = in_len / max(out_len, 1e-4)
+        actual_v_dur = probe_media(c_path)["duration"] or out_len
+        speed = in_len / max(actual_v_dur, 1e-4)
         gain = TIER_AUDIO_GAIN.get(tier, 0.24)
-        out_samples = max(1, int(round(out_len * SAMPLE_RATE)))
+        out_samples = max(1, int(round(actual_v_dur * SAMPLE_RATE)))
         atempo = ",".join(_atempo_chain(speed))
-        fade_out_st = max(0.0, out_len - 0.015)
+        fade_out_st = max(0.0, actual_v_dur - 0.015)
         lim = ",alimiter=limit=0.92:level=disabled" if tier == 3 else ""
         af = (
             f"highpass=f=75,lowpass=f=12500,{atempo},"
