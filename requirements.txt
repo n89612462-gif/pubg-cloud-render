@@ -1,0 +1,6 @@
+opencv-python-headless
+numpy
+soundfile
+scipy
+click
+faster-whisper
