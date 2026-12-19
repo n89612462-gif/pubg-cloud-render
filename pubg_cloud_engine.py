@@ -165,8 +165,8 @@ def render_segment(args):
         "scale=1920:1080:force_original_aspect_ratio=decrease,"
         "pad=1920:1080:(ow-iw)/2:(oh-ih)/2:color=black,"
     )
-    if is_slow or pts_factor >= 1.35:
-        interp = f"minterpolate=fps={tfps}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1:scd=none,"
+    if is_slow:
+        interp = f"minterpolate=fps={tfps}:mi_mode=mci:mc_mode=obmc:me_mode=bidir:scd=none,"
         grade = CINEMATIC_GRADE_ACTION
         tag = "IMPACT-90FPS"
     else:
@@ -237,12 +237,12 @@ def main(stage, input_video, input_audio, output_video, plan_file, segments_dir,
             if (i - 1) % num_workers == worker_id
         ]
         n_threads = workers if workers > 0 else max(1, min(4, os.cpu_count() or 2))
-        print(f"WORKER {worker_id+1}/{num_workers} | Assigned {len(my_tasks)}/{len(segments)} segments | Threads: {n_threads}")
+        print(f"WORKER {worker_id+1}/{num_workers} | Assigned {len(my_tasks)}/{len(segments)} segments | Threads: {n_threads}", flush=True)
         with ThreadPoolExecutor(max_workers=n_threads) as pool:
             futs = [pool.submit(render_segment, t) for t in my_tasks]
             for fut in as_completed(futs):
                 _, _, msg = fut.result()
-                print(msg)
+                print(msg, flush=True)
         print(f"WORKER {worker_id+1} DONE in {time.time()-t0:.1f}s")
         return
 
