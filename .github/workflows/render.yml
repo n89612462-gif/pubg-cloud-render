@@ -27,6 +27,16 @@ on:
         required: false
         default: '22'
         type: string
+      crf:
+        description: 'جودة الفيديو (18 أعلى، 20 متوازن، 22 أصغر)'
+        required: false
+        default: '20'
+        type: string
+      game_gain:
+        description: 'مستوى صوت اللعبة الأصلي (0 كتم، 1 متوازن)'
+        required: false
+        default: '1.0'
+        type: string
       whisper_model:
         description: 'موديل Whisper السحابي'
         required: false
@@ -63,8 +73,8 @@ jobs:
           gh release download raw-assets --pattern "${{ inputs.video_file }}" --dir input --clobber
           gh release download raw-assets --pattern "${{ inputs.audio_file }}" --dir input --clobber
           mv "input/${{ inputs.video_file }}" input/video.mp4
-          ffmpeg -y -i "input/${{ inputs.audio_file }}" -ac 2 -ar 44100 input/music.wav -loglevel error
-      - name: Generate Render Plan (LPT Balanced)
+          ffmpeg -y -i "input/${{ inputs.audio_file }}" -ac 2 -ar 48000 input/music.wav -loglevel error
+      - name: Generate Render Plan (v2 AV Fusion + LPT)
         run: |
           python pubg_cloud_engine.py --stage plan -i input/video.mp4 -a input/music.wav --plan-file plan.json --max-clips "${{ inputs.max_clips }}"
       - uses: actions/upload-artifact@v4
@@ -101,13 +111,15 @@ jobs:
           mkdir -p input segments
           gh release download raw-assets --pattern "${{ inputs.video_file }}" --dir input --clobber
           mv "input/${{ inputs.video_file }}" input/video.mp4
-      - name: Render Assigned Segments (LPT)
+      - name: Render Assigned Segments (v2 Video + Game Audio)
         run: |
-          python pubg_cloud_engine.py --stage worker -i input/video.mp4 --plan-file plan.json --segments-dir segments --worker-id ${{ matrix.worker_id }} --num-workers 6
+          python pubg_cloud_engine.py --stage worker -i input/video.mp4 --plan-file plan.json --segments-dir segments --worker-id ${{ matrix.worker_id }} --num-workers 6 --crf "${{ inputs.crf }}"
       - uses: actions/upload-artifact@v4
         with:
           name: segments-worker-${{ matrix.worker_id }}
-          path: segments/seg_*.mp4
+          path: |
+            segments/seg_*.mp4
+            segments/seg_*.wav
           if-no-files-found: ignore
 
   merge:
@@ -133,14 +145,14 @@ jobs:
           pattern: segments-worker-*
           path: segments
           merge-multiple: true
-      - name: Download Audio & Merge Final Video
+      - name: Download Audio & Merge Final Video (Ducking + 2-Pass Loudnorm)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p input output
           gh release download raw-assets --pattern "${{ inputs.audio_file }}" --dir input --clobber
-          ffmpeg -y -i "input/${{ inputs.audio_file }}" -ac 2 -ar 44100 input/music.wav -loglevel error
-          python pubg_cloud_engine.py --stage merge -a input/music.wav --plan-file plan.json --segments-dir segments -o output/final_directors_cut.mp4
+          ffmpeg -y -i "input/${{ inputs.audio_file }}" -ac 2 -ar 48000 input/music.wav -loglevel error
+          python pubg_cloud_engine.py --stage merge -a input/music.wav --plan-file plan.json --segments-dir segments -o output/final_directors_cut.mp4 --game-gain "${{ inputs.game_gain }}"
       - name: Run Automated QC Gate
         run: |
           python qc_gate.py -i output/final_directors_cut.mp4 -o output/qc_report.json --width 1920 --height 1080 --target-lufs -14.0
