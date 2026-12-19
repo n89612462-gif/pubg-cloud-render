@@ -1,18 +1,22 @@
 #!/usr/bin/env python3
 from __future__ import annotations
-import json, os, shutil, tempfile, subprocess, time
+import json, math, os, shutil, tempfile, subprocess, time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-# Heavy deps (cv2/numpy/soundfile/scipy) are lazy-imported only in plan stage.
 import click
+
+# Heavy deps (cv2/numpy/soundfile/scipy) are lazy-imported only in plan stage.
 
 CONFIG = {
     "scan_fps": 20.0,
     "min_gap_sec": 3.5,
     "slowmo_window_sec": 0.85,
     "target_fps": 90,
-    "min_beat_gap": 3.2,
+    "min_beat_gap": 1.8,
     "max_anchors": 22,
+    "max_calm_stretch": 1.50,
+    "max_calm_speedup": 3.00,
+    "max_chunk_out_sec": 8.0,
 }
 
 CINEMATIC_GRADE_ACTION = (
@@ -26,14 +30,16 @@ CINEMATIC_GRADE_CALM = (
     "vignette=PI/4.2"
 )
 
+
+def estimate_segment_cost(seg: dict) -> float:
+    out_len = max(0.0, float(seg["ae"]) - float(seg["as"]))
+    return out_len * (4.5 if seg.get("is_slow") else 1.0)
+
+
 def assign_segments_lpt(segments: list[dict], num_workers: int) -> dict[int, list[int]]:
     """Assign 1-based segment indices across workers using LPT bin packing."""
     num_workers = max(1, int(num_workers))
-    scored = []
-    for idx, seg in enumerate(segments, 1):
-        out_len = max(0.0, float(seg["ae"]) - float(seg["as"]))
-        cost = out_len * (4.5 if seg.get("is_slow") else 1.0)
-        scored.append((cost, idx))
+    scored = [(estimate_segment_cost(seg), idx) for idx, seg in enumerate(segments, 1)]
     scored.sort(key=lambda x: (-x[0], x[1]))
     loads = [0.0] * num_workers
     buckets = {w: [] for w in range(num_workers)}
@@ -45,11 +51,13 @@ def assign_segments_lpt(segments: list[dict], num_workers: int) -> dict[int, lis
         buckets[w].sort()
     return buckets
 
+
 def run_checked(cmd):
     p = subprocess.run([str(x) for x in cmd], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     if p.returncode:
         raise RuntimeError((p.stderr or "")[-4000:])
     return p
+
 
 def probe_duration(path: Path) -> dict:
     data = json.loads(run_checked([
@@ -65,10 +73,13 @@ def probe_duration(path: Path) -> dict:
         fps = num / max(den, 1e-6)
     return {"duration": dur, "fps": fps}
 
-def detect_music_beats(wav_path: Path, max_beats: int) -> list[float]:
+
+def detect_music_beats(wav_path: Path) -> list[tuple[float, float]]:
+    """Return full pool of (time_sec, normalized_onset_strength) beats sorted by time."""
     import numpy as np
     import soundfile as sf
     from scipy import signal
+
     audio, sr = sf.read(str(wav_path))
     if audio.ndim > 1:
         audio = np.mean(audio, axis=1)
@@ -76,18 +87,28 @@ def detect_music_beats(wav_path: Path, max_beats: int) -> list[float]:
     bass = signal.sosfiltfilt(sos, audio)
     hop = int(sr * 0.02)
     n_frames = len(bass) // hop
+    if n_frames < 10:
+        return []
     env = np.sqrt(np.mean(bass[:n_frames * hop].reshape(n_frames, hop) ** 2, axis=1))
     env = np.convolve(env, np.ones(5) / 5.0, mode="same")
     onset = np.maximum(0.0, np.diff(env, prepend=env[0]))
-    thresh = float(np.percentile(onset, 80))
-    min_dist = int(CONFIG["min_beat_gap"] / 0.02)
-    peaks, _ = signal.find_peaks(onset, height=thresh, distance=min_dist)
+    max_onset = float(np.max(onset)) or 1.0
+    norm_onset = onset / max_onset
+    thresh = float(np.percentile(norm_onset, 65))
+    min_dist = max(1, int(CONFIG["min_beat_gap"] / 0.02))
+    peaks, _ = signal.find_peaks(norm_onset, height=thresh, distance=min_dist)
     total_dur = len(audio) / sr
-    return [float(p * 0.02) for p in peaks if 3.0 <= p * 0.02 <= total_dur - 3.0][:max_beats]
+    return [
+        (float(p * 0.02), float(norm_onset[p]))
+        for p in peaks
+        if 2.0 <= p * 0.02 <= total_dur - 2.0
+    ]
+
 
 def detect_video_anchors(video_path: Path, info: dict, max_anchors: int) -> list[float]:
     import cv2
     import numpy as np
+
     fps = info["fps"]
     dur = info["duration"]
     step = max(1, int(round(fps / CONFIG["scan_fps"])))
@@ -147,32 +168,123 @@ def detect_video_anchors(video_path: Path, info: dict, max_anchors: int) -> list
     selected.sort()
     return [t for t, _ in selected]
 
-def build_continuous_segments(v_dur: float, a_dur: float, v_anchors: list[float], a_beats: list[float]):
-    n = min(len(v_anchors), len(a_beats))
-    v_pts, a_pts = v_anchors[:n], a_beats[:n]
+
+def _append_calm_chunked(segments: list[dict], vs: float, ve: float, as_: float, ae: float, max_out: float):
+    in_len = ve - vs
+    out_len = ae - as_
+    if in_len <= 0.05 or out_len <= 0.05:
+        return
+    chunks = max(1, int(math.ceil(out_len / max_out)))
+    for j in range(chunks):
+        t0, t1 = j / chunks, (j + 1) / chunks
+        segments.append({
+            "vs": vs + in_len * t0,
+            "ve": vs + in_len * t1,
+            "as": as_ + out_len * t0,
+            "ae": as_ + out_len * t1,
+            "is_slow": False,
+        })
+
+
+def build_continuous_segments(
+    v_dur: float,
+    a_dur: float,
+    v_anchors: list[float],
+    a_beats: list[tuple[float, float]],
+) -> tuple[list[dict], dict]:
+    """Match video anchors monotonically to strong beats with strict speed-ratio bounds."""
     sw = CONFIG["slowmo_window_sec"]
+    max_stretch = CONFIG["max_calm_stretch"]
+    max_speedup = CONFIG["max_calm_speedup"]
+    max_out = CONFIG["max_chunk_out_sec"]
 
-    pairs = [(0.0, 0.0, False)]
-    for vt, at in zip(v_pts, a_pts):
-        v_s = max(pairs[-1][0] + 0.15, vt - sw * 0.45)
+    norm_beats: list[tuple[float, float]] = [
+        (float(b[0]), float(b[1])) if isinstance(b, (tuple, list)) else (float(b), 0.5)
+        for b in a_beats
+    ]
+
+    used_beats: set[int] = set()
+    segments: list[dict] = []
+    prev_v, prev_a = 0.0, 0.0
+    matched_hits = 0
+
+    for vt in sorted(v_anchors):
+        if vt <= prev_v + 0.8 or vt >= v_dur - 0.5:
+            continue
+        v_s = max(prev_v + 0.25, vt - sw * 0.45)
         v_e = min(v_dur - 0.15, vt + sw * 0.55)
-        slow_out = (v_e - v_s) * 2.15
-        a_s = max(pairs[-1][1] + 0.15, at - slow_out * 0.40)
-        a_e = min(a_dur - 0.25, a_s + slow_out)
-        if v_e > v_s + 0.1 and a_e > a_s + 0.1:
-            pairs.append((v_s, a_s, False))
-            pairs.append((v_e, a_e, True))
+        if v_e - v_s < 0.25:
+            continue
 
-    segments = []
-    for i in range(1, len(pairs)):
-        vs, as_, _ = pairs[i - 1]
-        ve, ae, is_slow = pairs[i]
-        if ve > vs + 0.02 and ae > as_ + 0.02:
-            segments.append({"vs": vs, "ve": ve, "as": as_, "ae": ae, "is_slow": bool(is_slow)})
-    last_vs, last_as, _ = pairs[-1]
-    if v_dur > last_vs + 0.02 and a_dur > last_as + 0.02:
-        segments.append({"vs": last_vs, "ve": v_dur, "as": last_as, "ae": a_dur, "is_slow": False})
-    return segments
+        slow_out = (v_e - v_s) * 2.15
+        dv = v_s - prev_v
+        min_as = prev_a + max(0.20, dv / max_speedup)
+        max_as = prev_a + max(0.30, dv * max_stretch)
+        min_bt = min_as + slow_out * 0.40
+        max_bt = min(a_dur - slow_out * 0.60 - 0.25, max_as + slow_out * 0.40)
+        if max_bt < min_bt:
+            continue
+
+        target_bt = prev_a + dv + slow_out * 0.40
+        window_span = max(0.5, max_bt - min_bt)
+        best_i, best_score = None, -1e9
+        for i, (bt, strength) in enumerate(norm_beats):
+            if i in used_beats or bt < min_bt or bt > max_bt:
+                continue
+            dist_norm = abs(bt - target_bt) / window_span
+            score = strength * 0.65 - dist_norm * 0.35
+            if score > best_score:
+                best_score = score
+                best_i = i
+
+        if best_i is None:
+            continue
+
+        bt = norm_beats[best_i][0]
+        a_s = max(prev_a + 0.20, bt - slow_out * 0.40)
+        a_e = min(a_dur - 0.25, a_s + slow_out)
+        if a_e - a_s < slow_out * 0.80:
+            continue
+        if (a_s - prev_a) / max(dv, 1e-4) > max_stretch + 0.05:
+            continue
+
+        used_beats.add(best_i)
+        _append_calm_chunked(segments, prev_v, v_s, prev_a, a_s, max_out)
+        segments.append({"vs": v_s, "ve": v_e, "as": a_s, "ae": a_e, "is_slow": True})
+        prev_v, prev_a = v_e, a_e
+        matched_hits += 1
+
+    # Tail clamping: never freeze-frame video to fill leftover music duration
+    v_rem = max(0.0, v_dur - prev_v)
+    a_rem = max(0.0, a_dur - prev_a)
+    if v_rem > 0.05 and a_rem > 0.05:
+        tail_a = min(a_rem, v_rem * max_stretch)
+        tail_v = min(v_rem, tail_a * max_speedup)
+        _append_calm_chunked(segments, prev_v, prev_v + tail_v, prev_a, prev_a + tail_a, max_out)
+
+    calm_ratios = [
+        (s["ae"] - s["as"]) / max(s["ve"] - s["vs"], 1e-4)
+        for s in segments
+        if not s["is_slow"] and (s["ae"] - s["as"]) > 0.5
+    ]
+    effective_a_dur = segments[-1]["ae"] if segments else min(v_dur, a_dur)
+    meta = {
+        "effective_a_dur": round(effective_a_dur, 4),
+        "matched_hits": matched_hits,
+        "max_calm_stretch": round(max(calm_ratios), 3) if calm_ratios else 1.0,
+        "min_calm_ratio": round(min(calm_ratios), 3) if calm_ratios else 1.0,
+        "total_out_dur": round(sum(s["ae"] - s["as"] for s in segments), 3),
+    }
+
+    # Fail-fast guardrail against runaway stretch bugs
+    for idx, s in enumerate(segments, 1):
+        out_l = s["ae"] - s["as"]
+        ratio = out_l / max(s["ve"] - s["vs"], 1e-4)
+        if not s["is_slow"] and out_l > 1.0 and ratio > max_stretch + 0.15:
+            raise RuntimeError(f"Plan guardrail failed: CALM seg_{idx:03d} ratio={ratio:.2f}x (out={out_l:.2f}s)")
+
+    return segments, meta
+
 
 def render_segment(args):
     idx, total, src, out_dir, seg, tfps = args
@@ -211,7 +323,25 @@ def render_segment(args):
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
         str(c_path)
     ])
-    return idx, c_path, f"  [{idx}/{total}] {tag} | {vs:.1f}->{ve:.1f}s (out {out_len:.2f}s)"
+    return idx, c_path, f"  [{idx}/{total}] {tag} | {vs:.1f}->{ve:.1f}s (out {out_len:.2f}s, {pts_factor:.2f}x)"
+
+
+def mux_final_audio(merged: Path, aud: Path, out: Path):
+    merged_dur = probe_duration(merged)["duration"]
+    af = (
+        f"loudnorm=I=-14:TP=-1.5:LRA=11,"
+        f"afade=t=in:st=0:d=1.2,"
+        f"afade=t=out:st={max(0.0, merged_dur - 2.5):.4f}:d=2.5,"
+        f"atrim=0:{merged_dur:.4f},asetpts=PTS-STARTPTS"
+    )
+    run_checked([
+        "ffmpeg", "-hide_banner", "-y", "-i", str(merged), "-i", str(aud),
+        "-filter_complex", f"[1:a]{af}[a]",
+        "-map", "0:v", "-map", "[a]", "-c:v", "copy", "-c:a", "aac", "-b:a", "256k",
+        "-shortest", "-movflags", "+faststart", str(out)
+    ])
+    return merged_dur
+
 
 @click.command()
 @click.option("--stage", default="all", type=click.Choice(["all", "plan", "worker", "merge"]))
@@ -233,19 +363,33 @@ def main(stage, input_video, input_audio, output_video, plan_file, segments_dir,
         aud = Path(input_audio).resolve()
         v_info = probe_duration(src)
         a_info = probe_duration(aud)
-        a_beats = detect_music_beats(aud, max_beats=max_clips)
+        a_beats = detect_music_beats(aud)
         v_anchors = detect_video_anchors(src, v_info, max_anchors=max_clips)
-        segments = build_continuous_segments(v_info["duration"], a_info["duration"], v_anchors, a_beats)
+        segments, meta = build_continuous_segments(v_info["duration"], a_info["duration"], v_anchors, a_beats)
         Path(plan_file).write_text(json.dumps({
             "v_dur": v_info["duration"],
             "a_dur": a_info["duration"],
-            "beats": len(a_beats),
+            "effective_a_dur": meta["effective_a_dur"],
+            "beat_pool": len(a_beats),
             "anchors": len(v_anchors),
+            "matched_hits": meta["matched_hits"],
+            "max_calm_stretch": meta["max_calm_stretch"],
+            "min_calm_ratio": meta["min_calm_ratio"],
+            "total_out_dur": meta["total_out_dur"],
             "segments": segments
         }, indent=2), encoding="utf-8")
         preview = assign_segments_lpt(segments, 6)
-        dist = ", ".join(f"W{k}:{len(v)}" for k, v in preview.items())
-        print(f"PLAN READY: {len(segments)} segments -> {plan_file} | 6-node LPT: [{dist}] ({time.time()-t0:.1f}s)", flush=True)
+        dist = ", ".join(
+            f"W{k}:{len(v)}({sum(estimate_segment_cost(segments[i-1]) for i in v):.0f}c)"
+            for k, v in preview.items()
+        )
+        print(
+            f"PLAN READY: {len(segments)} segments | hits={meta['matched_hits']}/{len(v_anchors)} "
+            f"(beats={len(a_beats)}) | v={v_info['duration']:.1f}s a={a_info['duration']:.1f}s "
+            f"out={meta['total_out_dur']:.1f}s | calm_ratio={meta['min_calm_ratio']:.2f}..{meta['max_calm_stretch']:.2f}x "
+            f"| 6-node LPT: [{dist}] ({time.time()-t0:.1f}s)",
+            flush=True
+        )
         return
 
     if stage == "worker":
@@ -278,8 +422,6 @@ def main(stage, input_video, input_audio, output_video, plan_file, segments_dir,
         aud = Path(input_audio).resolve()
         out = Path(output_video).resolve()
         out.parent.mkdir(parents=True, exist_ok=True)
-        plan = json.loads(Path(plan_file).read_text(encoding="utf-8"))
-        a_dur = plan["a_dur"]
         seg_dir = Path(segments_dir).resolve()
         chunks = sorted(seg_dir.glob("seg_*.mp4"))
         if not chunks:
@@ -288,18 +430,8 @@ def main(stage, input_video, input_audio, output_video, plan_file, segments_dir,
         lst.write_text("\n".join(f"file '{c.resolve()}'" for c in chunks), encoding="utf-8")
         merged = seg_dir / "merged.mp4"
         run_checked(["ffmpeg", "-hide_banner", "-y", "-f", "concat", "-safe", "0", "-i", str(lst), "-c", "copy", str(merged)])
-        af = (
-            f"afade=t=in:st=0:d=1.2,"
-            f"afade=t=out:st={max(0, a_dur - 2.5):.4f}:d=2.5,"
-            f"loudnorm=I=-14:TP=-1.5:LRA=11"
-        )
-        run_checked([
-            "ffmpeg", "-hide_banner", "-y", "-i", str(merged), "-i", str(aud),
-            "-filter_complex", f"[1:a]{af}[a]",
-            "-map", "0:v", "-map", "[a]", "-c:v", "copy", "-c:a", "aac", "-b:a", "256k",
-            "-shortest", "-movflags", "+faststart", str(out)
-        ])
-        print(f"MERGE DONE ({len(chunks)} chunks) in {time.time()-t0:.1f}s -> {out}", flush=True)
+        merged_dur = mux_final_audio(merged, aud, out)
+        print(f"MERGE DONE ({len(chunks)} chunks, {merged_dur:.2f}s) in {time.time()-t0:.1f}s -> {out}", flush=True)
         return
 
     # الوضع المحلي الموحد (all)
@@ -309,35 +441,27 @@ def main(stage, input_video, input_audio, output_video, plan_file, segments_dir,
     out.parent.mkdir(parents=True, exist_ok=True)
     v_info = probe_duration(src)
     a_info = probe_duration(aud)
-    a_beats = detect_music_beats(aud, max_beats=max_clips)
+    a_beats = detect_music_beats(aud)
     v_anchors = detect_video_anchors(src, v_info, max_anchors=max_clips)
-    segments = build_continuous_segments(v_info["duration"], a_info["duration"], v_anchors, a_beats)
+    segments, meta = build_continuous_segments(v_info["duration"], a_info["duration"], v_anchors, a_beats)
+    print(f"LOCAL PLAN: {len(segments)} segments | hits={meta['matched_hits']} | out={meta['total_out_dur']:.1f}s", flush=True)
     tmp = Path(tempfile.mkdtemp(prefix="cloud_director_"))
     try:
         n_threads = workers if workers > 0 else max(1, min(4, os.cpu_count() or 2))
         tasks = [(i, len(segments), src, tmp, seg, tfps) for i, seg in enumerate(segments, 1)]
         with ThreadPoolExecutor(max_workers=n_threads) as pool:
             for fut in as_completed([pool.submit(render_segment, t) for t in tasks]):
-                print(fut.result()[2])
+                print(fut.result()[2], flush=True)
         chunks = sorted(tmp.glob("seg_*.mp4"))
         lst = tmp / "list.txt"
         lst.write_text("\n".join(f"file '{c}'" for c in chunks), encoding="utf-8")
         merged = tmp / "merged.mp4"
         run_checked(["ffmpeg", "-hide_banner", "-y", "-f", "concat", "-safe", "0", "-i", str(lst), "-c", "copy", str(merged)])
-        af = (
-            f"afade=t=in:st=0:d=1.2,"
-            f"afade=t=out:st={max(0, a_info['duration'] - 2.5):.4f}:d=2.5,"
-            f"loudnorm=I=-14:TP=-1.5:LRA=11"
-        )
-        run_checked([
-            "ffmpeg", "-hide_banner", "-y", "-i", str(merged), "-i", str(aud),
-            "-filter_complex", f"[1:a]{af}[a]",
-            "-map", "0:v", "-map", "[a]", "-c:v", "copy", "-c:a", "aac", "-b:a", "256k",
-            "-shortest", "-movflags", "+faststart", str(out)
-        ])
-        print(f"DIRECTOR'S CUT DONE in {time.time()-t0:.1f}s -> {out}")
+        merged_dur = mux_final_audio(merged, aud, out)
+        print(f"DIRECTOR'S CUT DONE ({merged_dur:.2f}s) in {time.time()-t0:.1f}s -> {out}", flush=True)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
 
 if __name__ == "__main__":
     main()
