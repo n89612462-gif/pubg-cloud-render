@@ -1,3 +1,42 @@
+# Secrets & local links
+.env
+.env.*
+vid_url.txt
+
+# Python & virtualenvs
+__pycache__/
+*.py[cod]
+venv/
+.venv/
+
+# Heavy media & models
+*.mp4
+*.mkv
+*.mov
+*.webm
+*.m4a
+*.mp3
+*.aac
+*.wav
+*.srt
+*.zip
+*.tar.gz
+*.db
+*.log
+*.bak
+
+# Runtime & scratch directories
 input/
 output/
-*.mp4
+segments/
+models/
+analysis/
+lab/
+temp_*/
+cloud_director_*/
+
+# Generated pipeline state
+plan.json
+qc_report.json
+transcript_words.json
+.DS_Store

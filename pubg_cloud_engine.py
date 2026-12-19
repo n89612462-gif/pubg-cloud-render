@@ -3,10 +3,7 @@ from __future__ import annotations
 import json, os, shutil, tempfile, subprocess, time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-import cv2
-import numpy as np
-import soundfile as sf
-from scipy import signal
+# Heavy deps (cv2/numpy/soundfile/scipy) are lazy-imported only in plan stage.
 import click
 
 CONFIG = {
@@ -29,6 +26,25 @@ CINEMATIC_GRADE_CALM = (
     "vignette=PI/4.2"
 )
 
+def assign_segments_lpt(segments: list[dict], num_workers: int) -> dict[int, list[int]]:
+    """Assign 1-based segment indices across workers using LPT bin packing."""
+    num_workers = max(1, int(num_workers))
+    scored = []
+    for idx, seg in enumerate(segments, 1):
+        out_len = max(0.0, float(seg["ae"]) - float(seg["as"]))
+        cost = out_len * (4.5 if seg.get("is_slow") else 1.0)
+        scored.append((cost, idx))
+    scored.sort(key=lambda x: (-x[0], x[1]))
+    loads = [0.0] * num_workers
+    buckets = {w: [] for w in range(num_workers)}
+    for cost, idx in scored:
+        w = min(range(num_workers), key=lambda k: (loads[k], k))
+        buckets[w].append(idx)
+        loads[w] += cost
+    for w in buckets:
+        buckets[w].sort()
+    return buckets
+
 def run_checked(cmd):
     p = subprocess.run([str(x) for x in cmd], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     if p.returncode:
@@ -50,6 +66,9 @@ def probe_duration(path: Path) -> dict:
     return {"duration": dur, "fps": fps}
 
 def detect_music_beats(wav_path: Path, max_beats: int) -> list[float]:
+    import numpy as np
+    import soundfile as sf
+    from scipy import signal
     audio, sr = sf.read(str(wav_path))
     if audio.ndim > 1:
         audio = np.mean(audio, axis=1)
@@ -67,6 +86,8 @@ def detect_music_beats(wav_path: Path, max_beats: int) -> list[float]:
     return [float(p * 0.02) for p in peaks if 3.0 <= p * 0.02 <= total_dur - 3.0][:max_beats]
 
 def detect_video_anchors(video_path: Path, info: dict, max_anchors: int) -> list[float]:
+    import cv2
+    import numpy as np
     fps = info["fps"]
     dur = info["duration"]
     step = max(1, int(round(fps / CONFIG["scan_fps"])))
@@ -222,7 +243,9 @@ def main(stage, input_video, input_audio, output_video, plan_file, segments_dir,
             "anchors": len(v_anchors),
             "segments": segments
         }, indent=2), encoding="utf-8")
-        print(f"PLAN READY: {len(segments)} segments saved to {plan_file} ({time.time()-t0:.1f}s)")
+        preview = assign_segments_lpt(segments, 6)
+        dist = ", ".join(f"W{k}:{len(v)}" for k, v in preview.items())
+        print(f"PLAN READY: {len(segments)} segments -> {plan_file} | 6-node LPT: [{dist}] ({time.time()-t0:.1f}s)", flush=True)
         return
 
     if stage == "worker":
@@ -231,11 +254,16 @@ def main(stage, input_video, input_audio, output_video, plan_file, segments_dir,
         out_dir.mkdir(parents=True, exist_ok=True)
         plan = json.loads(Path(plan_file).read_text(encoding="utf-8"))
         segments = plan["segments"]
+        buckets = assign_segments_lpt(segments, num_workers)
+        assigned_ids = set(buckets.get(worker_id, []))
         my_tasks = [
             (i, len(segments), src, out_dir, seg, tfps)
             for i, seg in enumerate(segments, 1)
-            if (i - 1) % num_workers == worker_id
+            if i in assigned_ids
         ]
+        if not my_tasks:
+            print(f"WORKER {worker_id+1}/{num_workers} | No segments assigned — exiting cleanly.", flush=True)
+            return
         n_threads = workers if workers > 0 else max(1, min(4, os.cpu_count() or 2))
         print(f"WORKER {worker_id+1}/{num_workers} | Assigned {len(my_tasks)}/{len(segments)} segments | Threads: {n_threads}", flush=True)
         with ThreadPoolExecutor(max_workers=n_threads) as pool:
@@ -243,7 +271,7 @@ def main(stage, input_video, input_audio, output_video, plan_file, segments_dir,
             for fut in as_completed(futs):
                 _, _, msg = fut.result()
                 print(msg, flush=True)
-        print(f"WORKER {worker_id+1} DONE in {time.time()-t0:.1f}s")
+        print(f"WORKER {worker_id+1} DONE in {time.time()-t0:.1f}s", flush=True)
         return
 
     if stage == "merge":
@@ -271,7 +299,7 @@ def main(stage, input_video, input_audio, output_video, plan_file, segments_dir,
             "-map", "0:v", "-map", "[a]", "-c:v", "copy", "-c:a", "aac", "-b:a", "256k",
             "-shortest", "-movflags", "+faststart", str(out)
         ])
-        print(f"MERGE DONE ({len(chunks)} chunks) in {time.time()-t0:.1f}s -> {out}")
+        print(f"MERGE DONE ({len(chunks)} chunks) in {time.time()-t0:.1f}s -> {out}", flush=True)
         return
 
     # الوضع المحلي الموحد (all)

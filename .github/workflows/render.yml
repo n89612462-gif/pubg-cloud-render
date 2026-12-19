@@ -41,10 +41,10 @@ permissions:
   contents: write
 
 jobs:
-  # 1. الخادم المخطِّط: يحلل الفيديو والصوت ويوزع الخطة على 6 خوادم
   plan:
     if: inputs.mode == 'pubg' || inputs.mode == 'both'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -64,7 +64,7 @@ jobs:
           gh release download raw-assets --pattern "${{ inputs.audio_file }}" --dir input --clobber
           mv "input/${{ inputs.video_file }}" input/video.mp4
           ffmpeg -y -i "input/${{ inputs.audio_file }}" -ac 2 -ar 44100 input/music.wav -loglevel error
-      - name: Generate Render Plan
+      - name: Generate Render Plan (LPT Balanced)
         run: |
           python pubg_cloud_engine.py --stage plan -i input/video.mp4 -a input/music.wav --plan-file plan.json --max-clips "${{ inputs.max_clips }}"
       - uses: actions/upload-artifact@v4
@@ -72,11 +72,11 @@ jobs:
           name: render-plan
           path: plan.json
 
-  # 2. ستة خوادم رندر متوازية تعمل في نفس اللحظة
   render-workers:
     if: inputs.mode == 'pubg' || inputs.mode == 'both'
     needs: plan
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       fail-fast: true
       matrix:
@@ -101,29 +101,30 @@ jobs:
           mkdir -p input segments
           gh release download raw-assets --pattern "${{ inputs.video_file }}" --dir input --clobber
           mv "input/${{ inputs.video_file }}" input/video.mp4
-      - name: Render Assigned Segments
+      - name: Render Assigned Segments (LPT)
         run: |
           python pubg_cloud_engine.py --stage worker -i input/video.mp4 --plan-file plan.json --segments-dir segments --worker-id ${{ matrix.worker_id }} --num-workers 6
       - uses: actions/upload-artifact@v4
         with:
           name: segments-worker-${{ matrix.worker_id }}
           path: segments/seg_*.mp4
+          if-no-files-found: ignore
 
-  # 3. الخادم المجمِّع: يدمج المقاطع الـ 22 مع الصوت النهائي بدون إعادة ترميز
   merge:
     if: inputs.mode == 'pubg' || inputs.mode == 'both'
     needs: [plan, render-workers]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
           cache: 'pip'
-      - name: Install dependencies
+      - name: Install Lightweight Merge Deps
         run: |
           sudo apt-get update && sudo apt-get install -y ffmpeg
-          pip install opencv-python-headless numpy soundfile scipy click
+          pip install click
       - uses: actions/download-artifact@v4
         with:
           name: render-plan
@@ -140,16 +141,28 @@ jobs:
           gh release download raw-assets --pattern "${{ inputs.audio_file }}" --dir input --clobber
           ffmpeg -y -i "input/${{ inputs.audio_file }}" -ac 2 -ar 44100 input/music.wav -loglevel error
           python pubg_cloud_engine.py --stage merge -a input/music.wav --plan-file plan.json --segments-dir segments -o output/final_directors_cut.mp4
-      - uses: actions/upload-artifact@v4
+      - name: Run Automated QC Gate
+        run: |
+          python qc_gate.py -i output/final_directors_cut.mp4 -o output/qc_report.json --width 1920 --height 1080 --target-lufs -14.0
+      - name: Upload QC Report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: qc-report
+          path: output/qc_report.json
+          if-no-files-found: ignore
+      - name: Upload Final Video
+        uses: actions/upload-artifact@v4
         with:
           name: final-directors-cut
           path: output/final_directors_cut.mp4
 
-  # 4. خادم مستقل لتفريغ الصوت سحابياً (يعمل بالتوازي عند اختيار whisper أو both)
   cloud-whisper:
     if: inputs.mode == 'whisper' || inputs.mode == 'both'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
