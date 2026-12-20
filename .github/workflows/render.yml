@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'وضع المعالجة (pubg | whisper | both)'
+        description: 'وضع المعالجة (pubg | whisper | both | ai_director)'
         required: true
         default: 'pubg'
         type: choice
@@ -12,6 +12,7 @@ on:
           - pubg
           - whisper
           - both
+          - ai_director
       video_file:
         description: 'اسم ملف الفيديو داخل raw-assets'
         required: false
@@ -37,6 +38,17 @@ on:
         required: false
         default: '1.0'
         type: string
+      style:
+        description: 'أسلوب المونتاج العالمي (لوضع ai_director)'
+        required: false
+        default: 'gaming_velocity'
+        type: choice
+        options:
+          - gaming_velocity
+          - hormozi_reels
+          - mrbeast_retention
+          - phonk_drift
+          - cinematic_vox
       whisper_model:
         description: 'موديل Whisper السحابي'
         required: false
@@ -262,3 +274,36 @@ jobs:
           path: |
             output/cloud_transcript.srt
             output/transcript_words.json
+
+  ai-director:
+    if: inputs.mode == 'ai_director'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Download Video Asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p input output
+          gh release download raw-assets --pattern "${{ inputs.video_file }}" --dir input --clobber
+          mv "input/${{ inputs.video_file }}" input/video.mp4
+      - name: Run AI Director (EDL)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          python ai_director.py --input input/video.mp4 --style "${{ inputs.style }}" --max-clips "${{ inputs.max_clips }}" --output edl.json
+      - name: Render EDL Cut
+        run: |
+          python edl_renderer.py --edl edl.json --output output/ai_director_cut.mp4
+      - name: Publish Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="ai-director-${{ github.run_number }}"
+          gh release create "$TAG" output/ai_director_cut.mp4 edl.json             --title "AI Director (${{ inputs.style }}) #${{ github.run_number }}"             --notes "Style: ${{ inputs.style }} | Source: ${{ inputs.video_file }}"
