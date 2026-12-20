@@ -95,6 +95,20 @@ def probe_media(path: Path) -> dict:
     }
 
 
+def _slowmo_game_filter(speed: float, atempo: str) -> str:
+    """Reduce metallic hiss/artifacts during deep slow-mo without muting 1.0x impacts."""
+    if speed < 0.75:
+        ratio = max(0.0, min(1.0, (speed - 0.20) / 0.55))
+        lp_hz = int(3800 + ratio * 6700)          # 3800Hz -> 10500Hz
+        gain_mult = 0.35 + ratio * 0.55         # 0.35x -> 0.90x
+        hp_hz = 105
+        return (
+            f"highpass=f={hp_hz},lowpass=f={lp_hz},{atempo},"
+            f"volume={gain_mult:.3f},afade=t=in:d=0.04,afade=t=out:d=0.04,"
+        )
+    return f"highpass=f=75,lowpass=f=12500,{atempo},"
+
+
 def _atempo_chain(speed: float) -> list[str]:
     s = max(0.25, min(4.0, float(speed)))
     filters = []
@@ -551,7 +565,7 @@ def render_segment(args):
         fade_out_st = max(0.0, actual_v_dur - 0.015)
         lim = ",alimiter=limit=0.92:level=disabled" if tier == 3 else ""
         af = (
-            f"highpass=f=75,lowpass=f=12500,{atempo},"
+            f"{_slowmo_game_filter(speed, atempo)}"
             f"volume={gain:.3f}{lim},"
             f"afade=t=in:st=0:d=0.012,afade=t=out:st={fade_out_st:.4f}:d=0.015,"
             f"aresample={SAMPLE_RATE},aformat=channel_layouts=stereo,"
