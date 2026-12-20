@@ -38,6 +38,11 @@ on:
         required: false
         default: '1.0'
         type: string
+      script:
+        description: 'تعليمات/سكريبت المونتاج (لوضع ai_director)'
+        required: false
+        default: ''
+        type: string
       style:
         description: 'أسلوب المونتاج العالمي (لوضع ai_director)'
         required: false
@@ -297,7 +302,7 @@ jobs:
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
-          python ai_director.py --input input/video.mp4 --style "${{ inputs.style }}" --max-clips "${{ inputs.max_clips }}" --output edl.json
+          python ai_director.py --input input/video.mp4 --style "${{ inputs.style }}" --script "${{ inputs.script }}" --max-clips "${{ inputs.max_clips }}" --output edl.json
       - name: Render EDL Cut
         run: |
           python edl_renderer.py --edl edl.json --output output/ai_director_cut.mp4
