@@ -1,0 +1,14 @@
+{
+  "name": "OpenCode Web Server",
+  "image": "mcr.microsoft.com/devcontainers/base:ubuntu",
+  "forwardPorts": [4096],
+  "portsAttributes": {
+    "4096": {
+      "label": "OpenCode Web UI",
+      "onAutoForward": "notify",
+      "visibility": "private"
+    }
+  },
+  "postCreateCommand": "bash -c 'curl -fsSL https://opencode.ai/v2/install | bash || npm install -g @opencode/cli'",
+  "postStartCommand": "bash -c 'export PATH=\"$HOME/.opencode/bin:$HOME/.local/bin:$PATH\"; if [ -z \"$OPENCODE_PASSWORD\" ]; then echo \"OPENCODE_PASSWORD is not set in Codespaces Secrets\"; exit 1; fi; pkill -f \"opencode.*serve\" || true; nohup opencode serve --hostname 0.0.0.0 --port 4096 > /tmp/opencode.log 2>&1 &'"
+}
